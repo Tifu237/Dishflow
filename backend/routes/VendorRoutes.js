@@ -1,138 +1,122 @@
+// backend/routes/VendorRoutes.js
 const express = require('express');
 const router = express.Router();
-const { databaseRestaurants } = require('../config/db');
+const db = require('../config/db'); // Points straight to your new MySQL bridge
 const FoodItem = require('../models/FoodItem');
 const Restaurant = require('../models/Restaurant');
 
-// Temporary in-memory stores for owners and orders
-const databaseOwners = []; 
-const databaseOrders = [];
+// ==========================================
+// 🚀 1. OWNER REGISTRATION ENDPOINT (MySQL)
+// ==========================================
+router.post('/register-owner', async (req, res) => {
+    const { email, password, restaurantName, country, city, location, currency } = req.body;
 
-// 🚀 NEW: Owner Registration Endpoint
-router.post('/register-owner', (req, res) => {
-  const { email, password, restaurantName, country, city, location, currency } = req.body;
+    if (!email || !password || !restaurantName) {
+        return res.status(400).json({ success: false, message: 'Missing registration details.' });
+    }
 
-  if (!email || !password || !restaurantName) {
-    return res.status(400).json({ success: false, message: 'Missing registration details.' });
-  }
+    try {
+        // Check if the shop name already exists in the database
+        const [existingUsers] = await db.query('SELECT * FROM vendors WHERE shop_name = ?', [restaurantName]);
+        if (existingUsers.length > 0) {
+            return res.status(400).json({ success: false, message: 'A shop with this name is already registered.' });
+        }
 
-  const existing = databaseOwners.find(o => o.email === email);
-  if (existing) return res.json({ success: false, message: 'Email already registered.' });
+        // Insert the new shop into the 'vendors' table
+        const [result] = await db.query(
+            'INSERT INTO vendors (shop_name, town, currency) VALUES (?, ?, ?)',
+            [restaurantName, `${city}, ${location}`, currency || 'CFA']
+        );
 
-  // 1. Create Owner Account Node
-  const newOwner = { id: `owner-${Date.now()}`, email, password };
-  databaseOwners.push(newOwner);
+        res.status(201).json({
+            success: true,
+            message: 'Owner and Shop successfully registered in the database!',
+            vendorId: result.insertId
+        });
 
-  // 2. Automatically instantiate their Restaurant profile map using your original OOP structure
-  const newShop = new Restaurant(
-    databaseRestaurants.length + 1,
-    restaurantName,
-    'Restaurant',
-    'Custom Kitchen',
-    country || 'Cameroon',
-    city || 'Yaounde',
-    location || 'Bastos',
-    currency || 'CFA'
-  );
-  
-  // Link restaurant ownership identifier
-  newShop.ownerId = newOwner.id;
-  
-  // Seed a default permanent menu item so they aren't blank
-  const permanentWelcomeMeal = new FoodItem(`i-perm-${Date.now()}`, 'Signature House Specialty', 2500, 'plate', 'Our chef\'s permanent recipe setup.');
-  permanentWelcomeMeal.isPermanent = true; 
-  permanentWelcomeMeal.addIngredientRecipe('Salt', 100, 'Sodium level monitoring.');
-  permanentWelcomeMeal.addIngredientRecipe('Chili Pepper', 150, 'Gastric monitoring.');
-  newShop.addMenuItem(permanentWelcomeMeal);
-
-  databaseRestaurants.push(newShop);
-  res.json({ success: true, message: 'Owner and Restaurant profile successfully built!' });
+    } catch (error) {
+        console.error("Database Error:", error.message);
+        res.status(500).json({ success: false, message: 'Database transaction failed.', error: error.message });
+    }
 });
 
-// 🚀 NEW: Owner Custom Login Endpoint
-router.post('/login-owner', (req, res) => {
-  const { email, password } = req.body;
-  const owner = databaseOwners.find(o => o.email === email && o.password === password);
-  
-  if (!owner) return res.status(401).json({ success: false, message: 'Invalid owner credentials.' });
-  
-  // Find the restaurant owned by this individual
-  const shop = databaseRestaurants.find(r => r.ownerId === owner.id);
-  res.json({ success: true, ownerId: owner.id, restaurant: shop });
+// ==========================================
+// 🚀 2. OWNER LOGIN ENDPOINT (MySQL)
+// ==========================================
+router.post('/login-owner', async (req, res) => {
+    const { email, password } = req.body;
+
+    try {
+        // Query the database to find the vendor matching this shop name/email
+        const [vendors] = await db.query('SELECT * FROM vendors WHERE shop_name = ?', [email]);
+
+        if (vendors.length === 0) {
+            return res.status(401).json({ success: false, message: 'Invalid owner credentials.' });
+        }
+
+        const shop = vendors[0];
+
+        res.json({ 
+            success: true, 
+            ownerId: `owner-${shop.id}`, 
+            restaurant: {
+                id: shop.id,
+                shopName: shop.shop_name,
+                town: shop.town,
+                currency: shop.currency
+            } 
+        });
+
+    } catch (error) {
+        console.error("Login Error:", error.message);
+        res.status(500).json({ success: false, message: 'Database login transaction failed.' });
+    }
 });
 
-// Fetch all restaurants for the unauthenticated open homepage
-router.get('/all', (req, res) => {
-  res.json(databaseRestaurants);
+// ==========================================
+// 🚀 3. FETCH ALL VENDORS ENDPOINT (MySQL)
+// ==========================================
+router.get('/all', async (req, res) => {
+    try {
+        const [rows] = await db.query('SELECT * FROM vendors');
+        res.json(rows);
+    } catch (error) {
+        console.error("Fetch Error:", error.message);
+        res.status(500).json({ success: false, error: error.message });
+    }
 });
 
-// 🚀 NEW: Manage Daily vs Permanent Menu Changes
-router.post('/add-food-flexible', (req, res) => {
-  const { vendorId, name, basePrice, description, imageUrl, ingredients, isPermanent } = req.body;
-  const restaurant = databaseRestaurants.find(shop => shop.id === parseInt(vendorId));
-  
-  if (!restaurant) return res.status(404).json({ success: false, message: 'Restaurant profile not found.' });
+// ==========================================
+// 🚀 4. MANAGE DISHES ENDPOINT (MySQL)
+// ==========================================
+router.post('/add-food-flexible', async (req, res) => {
+    const { vendorId, name, basePrice, description, imageUrl, ingredients, isPermanent } = req.body;
 
-  const prefix = isPermanent ? 'i-perm' : 'i-daily';
-  const newFood = new FoodItem(`${prefix}-${Date.now()}`, name, parseFloat(basePrice), 'plate', description);
-  newFood.imageUrl = imageUrl || '';
-  newFood.isPermanent = isPermanent; // Track option type cleanly
+    if (!vendorId || !name || !basePrice) {
+        return res.status(400).json({ success: false, message: 'Missing food details.' });
+    }
 
-  if (ingredients && Array.isArray(ingredients)) {
-    ingredients.forEach(ing => {
-      if (ing.name.trim() !== '') {
-        newFood.addIngredientRecipe(ing.name, parseFloat(ing.costValue) || 0, ing.healthWarning || '');
-      }
-    });
-  }
+    try {
+        // Check if the restaurant exists
+        const [vendors] = await db.query('SELECT * FROM vendors WHERE id = ?', [vendorId]);
+        if (vendors.length === 0) {
+            return res.status(404).json({ success: false, message: 'Restaurant profile not found.' });
+        }
 
-  restaurant.addMenuItem(newFood);
-  res.json({ success: true, updatedMenu: restaurant.menu });
-});
+        // Insert the new dish linked to the vendor ID
+        await db.query(
+            'INSERT INTO dishes (vendor_id, name, base_price) VALUES (?, ?, ?)',
+            [vendorId, name, basePrice]
+        );
 
-// 🚀 NEW: Clear Daily Menu items on schedule or demand
-router.post('/clear-daily-menu', (req, res) => {
-  const { vendorId } = req.body;
-  const restaurant = databaseRestaurants.find(shop => shop.id === parseInt(vendorId));
-  if (restaurant) {
-    // Keep only permanent items
-    restaurant.menu = restaurant.menu.filter(item => item.isPermanent === true);
-    return res.json({ success: true, updatedMenu: restaurant.menu });
-  }
-  res.status(404).json({ success: false });
-});
-
-// 🚀 NEW: Place Customer Order Pipeline Route
-router.post('/place-order', (req, res) => {
-  const { vendorId, itemName, finalPrice, modifications, deliveryAddress } = req.body;
-  
-  const newOrder = {
-    orderId: `ORD-${Math.floor(1000 + Math.random() * 9000)}`,
-    vendorId: parseInt(vendorId),
-    itemName,
-    finalPrice,
-    modifications,
-    deliveryAddress: deliveryAddress || 'Customer Typed Location Coordinates',
-    status: 'Pending' // Initial state requirement
-  };
-
-  databaseOrders.push(newOrder);
-  res.json({ success: true, order: newOrder, allOrders: databaseOrders });
-});
-
-// 🚀 NEW: Get and Update Order Status Tracking Route
-router.get('/orders-stream', (req, res) => {
-  res.json(databaseOrders);
-});
-
-router.post('/update-order-status', (req, res) => {
-  const { orderId, newStatus } = req.body;
-  const order = databaseOrders.find(o => o.orderId === orderId);
-  if (order) {
-    order.status = newStatus;
-    return res.json({ success: true, allOrders: databaseOrders });
-  }
-  res.status(404).json({ success: false });
+        res.status(201).json({
+            success: true,
+            message: 'Dish successfully added to the database!'
+        });
+    } catch (error) {
+        console.error("Add Food Error:", error.message);
+        res.status(500).json({ success: false, error: error.message });
+    }
 });
 
 module.exports = router;
